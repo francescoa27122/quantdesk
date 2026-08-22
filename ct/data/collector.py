@@ -99,6 +99,11 @@ class MarketDataCollector:
         self.stats = CollectorStats()
         self.feeds: list[MarketDataFeed] = []
         self._tasks: list[asyncio.Task[None]] = []
+        # Feeds paired with the tasks running them, so a task that ends can be
+        # named. `_tasks` alone cannot: it also holds the monitor, and a task
+        # name is a string that would have to be parsed back into a symbol.
+        self._feed_tasks: list[tuple[MarketDataFeed, asyncio.Task[None]]] = []
+        self._reported_down: set[str] = set()
         self._stopping = asyncio.Event()
 
         for symbol in self.config.symbols:
@@ -126,8 +131,9 @@ class MarketDataCollector:
                     on_reconnect=self._handle_reconnect,
                     config=self.feed_config, clock=self._now)
                 self.feeds.append(feed)
-                self._tasks.append(asyncio.create_task(
-                    feed.run(), name=f"feed-{symbol}-{tf}"))
+                task = asyncio.create_task(feed.run(), name=f"feed-{symbol}-{tf}")
+                self._tasks.append(task)
+                self._feed_tasks.append((feed, task))
         self._tasks.append(asyncio.create_task(self._monitor_loop(),
                                                name="collector-monitor"))
 
@@ -138,9 +144,19 @@ class MarketDataCollector:
         for task in self._tasks:
             task.cancel()
         for task in self._tasks:
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await task
+            except asyncio.CancelledError:
+                pass
+            except BaseException as exc:
+                # A task that died on its own hands its exception over here.
+                # It has already been reported by `_check_feed_tasks` if the
+                # monitor was running; either way shutdown must continue, or
+                # one dead feed prevents the exchange and the database from
+                # being closed.
+                log.error("task %s ended with %r", task.get_name(), exc)
         self._tasks.clear()
+        self._feed_tasks.clear()
         self.bus.publish(Event(EventType.ENGINE_STOPPING,
                                {"component": "collector"}, source="collector"))
 
@@ -241,6 +257,7 @@ class MarketDataCollector:
             except TimeoutError:
                 pass
             now = self._now()
+            self._check_feed_tasks()
             for fault in self.monitor.check_staleness(now):
                 self.bus.publish(Event(
                     EventType.DATA_INTEGRITY_DEGRADED,
@@ -253,7 +270,47 @@ class MarketDataCollector:
                 bars_already_known=self.stats.bars_already_known,
                 degraded=self.monitor.degraded_symbols(),
                 awaiting_first_bar=self.monitor.unknown_symbols(),
+                feeds_down=self.feeds_down(),
                 reconnects=self.stats.reconnects))
+
+    def feeds_down(self) -> list[str]:
+        """Feeds whose task has ended while the collector is still running.
+
+        Distinct from `degraded`: degraded means the data went bad, this means
+        the thing that fetches it is gone. Both were true for nineteen days in
+        August 2026 and only the first was ever said out loud.
+        """
+        return sorted(f"{feed.symbol} {feed.timeframe}"
+                      for feed, task in self._feed_tasks if task.done())
+
+    def _check_feed_tasks(self) -> None:
+        """Announce a feed task that ended, once, as a CRITICAL event.
+
+        A Task held in a list is never garbage-collected, so asyncio never
+        reports the exception that ended it — the collector is the only thing
+        in a position to notice. Announced on the transition rather than every
+        tick: a CRITICAL event every 30 seconds for nineteen days is not an
+        alarm, it is wallpaper. The standing condition rides in the heartbeat.
+        """
+        for feed, task in self._feed_tasks:
+            key = f"{feed.symbol} {feed.timeframe}"
+            if not task.done() or key in self._reported_down:
+                continue
+            self._reported_down.add(key)
+            exc: BaseException | None = None
+            if not task.cancelled():
+                # Also marks the exception retrieved, so it cannot resurface
+                # later as an unraisable warning with no context attached.
+                exc = task.exception()
+            detail = (f"feed task ended: {exc!r}" if exc is not None
+                      else "feed task ended without an exception "
+                           f"(given_up={feed.stats.given_up})")
+            log.error("%s %s: %s", feed.symbol, feed.timeframe, detail)
+            self.bus.publish(Event(
+                EventType.DATA_INTEGRITY_DEGRADED,
+                {"symbol": feed.symbol, "timeframe": feed.timeframe,
+                 "kind": "feed_down", "detail": detail},
+                severity=Severity.CRITICAL, source="collector"))
 
     # ── what the engine asks ─────────────────────────────────────────────
 
@@ -283,6 +340,7 @@ class MarketDataCollector:
             "tradeable": self.tradeable_symbols(),
             "feeds_given_up": [f"{f.symbol} {f.timeframe}" for f in self.feeds
                                if f.stats.given_up],
+            "feeds_down": self.feeds_down(),
         }
 
 
