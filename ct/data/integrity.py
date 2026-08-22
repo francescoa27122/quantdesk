@@ -55,6 +55,31 @@ def timeframe_seconds(timeframe: str) -> int:
             f"rather than guessing; a wrong value mis-detects every gap") from exc
 
 
+# Returned for "never stored a bar" — effectively infinite, because unknown is
+# not fresh. See `test_unknown_symbol_is_not_tradeable_before_any_data`.
+NEVER_SEEN_BARS = 10**6
+
+
+def bars_behind(newest: datetime | None, timeframe: str, now: datetime) -> int:
+    """Whole intervals of data missing, allowing for the still-forming candle.
+
+    **The one implementation of "how far behind is this?"** — `age_bars`, the
+    staleness gate and the container healthcheck all route through here. The
+    codebase already carries that rule for `data_age_bars`, whose comment
+    explains why: the risk engine's STALE_DATA gate and the health report must
+    not be able to hold different opinions about whether it is safe to trade.
+
+    The newest *closed* bar is always at least one interval old, because the
+    forming one is deliberately dropped (`MarketDataFeed._to_bars` — emitting it
+    would hand strategies a bar that is not final). The `- 1` is that allowance;
+    without it every healthy feed reads as one bar behind, forever.
+    """
+    if newest is None:
+        return NEVER_SEEN_BARS
+    secs = (now - newest).total_seconds()
+    return max(0, int(secs // timeframe_seconds(timeframe)) - 1)
+
+
 class IntegrityState(str, Enum):
     OK = "ok"
     DEGRADED = "degraded"
@@ -103,10 +128,7 @@ class SymbolHealth:
         return self.state is IntegrityState.OK
 
     def age_bars(self, now: datetime) -> int:
-        if self.last_bar_ts is None:
-            return 10**6            # effectively infinite; nothing is fresh
-        secs = (now - self.last_bar_ts).total_seconds()
-        return max(0, int(secs // timeframe_seconds(self.timeframe)) - 1)
+        return bars_behind(self.last_bar_ts, self.timeframe, now)
 
 
 @dataclass

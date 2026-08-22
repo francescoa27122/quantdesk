@@ -30,10 +30,12 @@ from ct.data import (
     IntegrityState,
     MarketDataCollector,
     MarketDataFeed,
+    SymbolHealth,
     iter_archive,
     parse_filename,
     timeframe_seconds,
 )
+from ct.data.freshness import assess_freshness, bars_behind, check_freshness
 from ct.data.history import ImportStats, UnknownPairError, read_csv
 from ct.events import EventBus, InMemoryEventLog
 from ct.events.types import EventType, Severity
@@ -848,3 +850,113 @@ def test_a_dead_feed_task_is_reported_rather_than_silently_absent():
     assert beats, "the monitor loop never ticked — the test proves nothing"
     assert beats[-1].payload["feeds_down"] == ["BTC/USD 1h"]
     assert summary["feeds_down"] == ["BTC/USD 1h"]
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Freshness — what the container healthcheck actually asserts
+# ══════════════════════════════════════════════════════════════════════════
+
+def test_a_current_feed_is_fresh():
+    """The newest CLOSED bar is always at least one interval behind now, because
+    the forming candle is deliberately dropped. That is the normal state and it
+    must not read as a fault."""
+    now = TS + 10 * H + timedelta(minutes=37)     # 10:37, newest closed is 09:00
+    report = assess_freshness({("BTC/USD", "1h"): TS + 9 * H}, now=now)
+    assert report.ok
+    assert report.stale == () and report.missing == ()
+
+
+def test_the_moment_before_a_bar_closes_is_still_fresh():
+    """The tightest healthy moment: 09:00 is the newest closed bar and it is
+    59 minutes until 10:00 closes. Getting this boundary wrong makes the check
+    flap once an hour, and an alarm that cries wolf hourly is one nobody reads.
+    """
+    now = TS + 10 * H + timedelta(minutes=59, seconds=59)
+    report = assess_freshness({("BTC/USD", "1h"): TS + 9 * H}, now=now)
+    assert report.ok, f"flapped at the boundary: {report.describe()}"
+
+
+def test_a_stalled_feed_is_reported_stale_and_named():
+    """Four intervals with no bar. `max_stale_bars=2` plus the forming-candle
+    allowance means this is the first hour that counts as a fault."""
+    now = TS + 14 * H
+    report = assess_freshness({("BTC/USD", "1h"): TS + 9 * H}, now=now)
+    assert not report.ok
+    assert report.stale and "BTC/USD 1h" in report.stale[0]
+    assert "BTC/USD 1h" in report.describe()
+
+
+def test_a_pair_with_no_candles_at_all_is_not_fresh():
+    """`None` is 'we have never stored a bar', which is the one state that must
+    never read as healthy — the same rule the integrity monitor applies to
+    UNKNOWN. A brand-new deployment is not a working one."""
+    report = assess_freshness({("BTC/USD", "1h"): None}, now=TS + 10 * H)
+    assert not report.ok
+    assert report.missing == ("BTC/USD 1h",)
+    assert "no candles" in report.describe()
+
+
+def test_one_stale_pair_fails_the_whole_check():
+    """Deliberately strict, matching `tradeable_symbols`: a strategy reading 4h
+    while the 1h feed is dead is trading on half a picture."""
+    now = TS + 14 * H
+    report = assess_freshness({
+        ("BTC/USD", "1h"): TS + 9 * H,        # stale
+        ("BTC/USD", "4h"): TS + 8 * H,        # fine on a 4h clock
+    }, now=now)
+    assert not report.ok
+    assert len(report.stale) == 1 and "1h" in report.stale[0]
+
+
+def test_the_healthcheck_and_the_integrity_monitor_use_one_arithmetic():
+    """`data_age_bars` carries a comment about the risk engine and this report
+    not being allowed to disagree. The same applies here: a second, subtly
+    different staleness calculation is how two parts of one system come to
+    hold different opinions about whether it is safe to trade."""
+    now = TS + 37 * H
+    newest = TS + 9 * H
+    health = SymbolHealth(symbol="BTC/USD", timeframe="1h")
+    health.last_bar_ts = newest
+    assert bars_behind(newest, "1h", now) == health.age_bars(now)
+
+
+def test_the_august_outage_would_have_failed_this_check():
+    """The regression that matters. Production held 2026-08-03T19:00 as the
+    newest bar on every pair while the container reported healthy for nineteen
+    days, because the check only proved it could reach the database."""
+    newest = datetime(2026, 8, 3, 19, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 8, 22, 10, 15, tzinfo=timezone.utc)
+    report = assess_freshness({
+        ("BTC/USD", "1h"): newest, ("BTC/USD", "4h"): newest,
+        ("BTC/USD", "1d"): newest, ("ETH/USD", "1h"): newest,
+        ("ETH/USD", "4h"): newest, ("ETH/USD", "1d"): newest,
+    }, now=now)
+    assert not report.ok
+    assert len(report.stale) == 6, "every pair was stale, not just the fast one"
+
+
+def test_checking_nothing_is_not_a_pass():
+    """An empty mapping means the check never looked at anything. Reporting
+    that as healthy is the precise failure this whole check exists to end."""
+    report = assess_freshness({}, now=TS)
+    assert not report.ok
+    assert "nothing" in report.describe().lower()
+
+
+def test_the_healthcheck_asks_about_every_pair_it_collects():
+    """The check must cover exactly what the collector ingests. Checking one
+    symbol while collecting two is how half a dead feed stays invisible."""
+    asked: list[tuple[str, str]] = []
+
+    async def latest(symbol: str, tf: str):
+        asked.append((symbol, tf))
+        return TS + 9 * H
+
+    report = asyncio.run(check_freshness(
+        latest, ("BTC/USD", "ETH/USD"), ("1h", "4h"), now=TS + 14 * H))
+
+    assert sorted(asked) == [("BTC/USD", "1h"), ("BTC/USD", "4h"),
+                             ("ETH/USD", "1h"), ("ETH/USD", "4h")]
+    assert not report.ok, "both 1h feeds were four intervals behind"
+    assert len(report.stale) == 2, "only the 1h pairs are stale on their clock"
+    assert report.checked == 4

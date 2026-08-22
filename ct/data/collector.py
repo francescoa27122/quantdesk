@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -344,9 +345,24 @@ class MarketDataCollector:
         }
 
 
+def _configured_pairs() -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The symbols and timeframes this collector ingests.
+
+    One reader, deliberately: the healthcheck and the collector must not be
+    able to disagree about what is being collected. A check that looks at one
+    symbol while two are ingested is how half a dead feed stays invisible.
+    """
+    symbols = tuple(s.strip() for s in
+                    os.environ.get("QD_SYMBOLS", "BTC/USD,ETH/USD").split(",")
+                    if s.strip())
+    timeframes = tuple(s.strip() for s in
+                       os.environ.get("QD_TIMEFRAMES", "1h,4h,1d").split(",")
+                       if s.strip())
+    return symbols, timeframes
+
+
 async def main(argv: Sequence[str] | None = None) -> int:
     """Entrypoint for `python -m ct.data.collector` (see docker-compose.yml)."""
-    import os
     import sys
 
     from ct.logging import configure as _configure_logging
@@ -355,22 +371,35 @@ async def main(argv: Sequence[str] | None = None) -> int:
     argv = list(argv if argv is not None else sys.argv[1:])
 
     if "--healthcheck" in argv:
-        # The compose healthcheck. Deliberately only proves the process can
-        # import and reach the database — claiming more would make the check
-        # itself a source of false confidence.
+        # The compose healthcheck. It used to prove only that the process could
+        # import and reach the database, and its comment said so honestly —
+        # but a check that cannot fail for the reason you care about is not a
+        # modest check, it is a misleading one. On 2026-08-04 the feed died and
+        # this returned `ok` every 60 seconds for nineteen days while the
+        # container showed `healthy`. It now also asserts that the data is
+        # current, which is the only thing this container exists to produce.
         dsn = os.environ.get("QD_DB_DSN")
         if not dsn:
             print("QD_DB_DSN not set")
             return 1
+        from ct.data.freshness import check_freshness
         from ct.store import Database
         db = Database(dsn, max_size=1)
         try:
             await db.connect(retries=1)
-            ok = await db.healthy()
+            if not await db.healthy():
+                print("database unreachable")
+                return 1
+            symbols, timeframes = _configured_pairs()
+            repo = CandleRepository(
+                db, exchange=os.environ.get("QD_EXCHANGE", "kraken"))
+            report = await check_freshness(
+                repo.latest_ts, symbols, timeframes,
+                now=datetime.now(timezone.utc))
         finally:
             await db.close()
-        print("ok" if ok else "database unreachable")
-        return 0 if ok else 1
+        print(report.describe())
+        return 0 if report.ok else 1
 
     import ccxt.pro as ccxtpro
 
@@ -380,10 +409,7 @@ async def main(argv: Sequence[str] | None = None) -> int:
     from ct.store import Database, PostgresEventSink, TeeEventLog
 
     dsn = os.environ["QD_DB_DSN"]
-    symbols = tuple(s.strip() for s in
-                    os.environ.get("QD_SYMBOLS", "BTC/USD,ETH/USD").split(",") if s.strip())
-    timeframes = tuple(s.strip() for s in
-                       os.environ.get("QD_TIMEFRAMES", "1h,4h,1d").split(",") if s.strip())
+    symbols, timeframes = _configured_pairs()
 
     db = Database(dsn)
     await db.connect()

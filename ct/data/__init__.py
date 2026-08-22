@@ -3,12 +3,13 @@
     feed.py        websocket with reconnect + jittered backoff + silence timer
     integrity.py   gap / stale / out-of-order / implausibility detection
     backfill.py    REST catch-up over the exchange's retained window
+    freshness.py   is the stored data current? — what the healthcheck asserts
     history.py     Kraken bulk OHLCVT CSV import (deep history; §7B)
     repository.py  idempotent candle persistence
     collector.py   the `qd-collector` entrypoint that wires them together
 
-`ct.data.integrity` and `ct.data.backfill` are pure and have no database or
-network dependency, which is why they carry the tests.
+`ct.data.integrity`, `ct.data.backfill` and `ct.data.freshness` are pure and
+have no database or network dependency, which is why they carry the tests.
 """
 
 from ct.data.backfill import Backfiller, BackfillResult, ccxt_fetcher
