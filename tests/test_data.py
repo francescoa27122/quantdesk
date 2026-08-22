@@ -35,6 +35,8 @@ from ct.data import (
     timeframe_seconds,
 )
 from ct.data.history import ImportStats, UnknownPairError, read_csv
+from ct.events import EventBus, InMemoryEventLog
+from ct.events.types import EventType, Severity
 from ct.models import Bar
 
 TS = datetime(2026, 7, 1, 0, 0, tzinfo=timezone.utc)
@@ -370,6 +372,83 @@ def test_feed_treats_silence_as_failure():
     asyncio.run(feed.run())
     assert feed.stats.given_up
     assert "no message" in feed.stats.last_error
+
+
+def test_a_backfill_that_fails_during_reconnect_does_not_kill_the_feed():
+    """Production 2026-08-04T02:31:02 — all six feeds died inside 400 ms.
+
+    Kraken dropped every socket at once (code 1006). Each feed caught it, and
+    `run()` called `_reconnect` **from inside its own `except` handler**.
+    `_reconnect` awaits `on_reconnect`, which REST-backfills the hole — and six
+    simultaneous catch-ups against a venue that just dropped everyone is the
+    thundering herd the backoff exists to prevent. When that REST call raised,
+    the exception was raised *inside an `except` block*, so the enclosing `try`
+    could not catch it: it propagated out of `run()` and every feed task died
+    permanently. The collector then heartbeated `degraded` for 19 days.
+
+    A failed catch-up must degrade the recovery, never end the feed.
+    """
+    attempts = {"n": 0}
+    reconnects = {"n": 0}
+
+    async def flaky(symbol, tf):
+        attempts["n"] += 1
+        if attempts["n"] <= 3:
+            raise ConnectionError("Connection closed by remote server, 1006")
+        feed.stop()
+        return _rows(TS, 3)
+
+    async def on_reconnect(sym, tf, last):
+        reconnects["n"] += 1
+        if reconnects["n"] == 1:
+            raise ConnectionError("kraken REST refused the catch-up")
+
+    async def sleeper(d):
+        return None
+
+    emitted: list[Bar] = []
+    feed = MarketDataFeed(flaky, "BTC/USD", "1h", on_bar=_collect(emitted),
+                          on_reconnect=on_reconnect,
+                          clock=lambda: TS + 100 * H, sleeper=sleeper)
+    asyncio.run(feed.run())          # must not raise
+
+    assert reconnects["n"] == 3, "a failed catch-up must not stop later retries"
+    assert emitted, "the feed must recover and go on delivering bars"
+    assert not feed.stats.given_up
+    # 3 socket drops + 1 failed catch-up. `last_error` is deliberately the
+    # newest error, so the later drops overwrite the handshake's — the counter
+    # is what proves it was recorded rather than swallowed.
+    assert feed.stats.failures == 4
+
+
+def test_a_bar_handler_that_raises_does_not_kill_the_feed():
+    """The same structural hole on the hot path.
+
+    `await self.on_bar(bar)` sat outside `run()`'s try/except, so a transient
+    Postgres error while storing one bar killed the stream for good. One bad
+    bar must cost one bar.
+    """
+    seen = {"n": 0}
+
+    async def watcher(symbol, tf):
+        if seen["n"] >= 3:
+            feed.stop()
+        return _rows(TS + seen["n"] * H, 2)
+
+    async def exploding_on_bar(b: Bar) -> None:
+        seen["n"] += 1
+        if seen["n"] == 1:
+            raise RuntimeError("asyncpg: connection was closed")
+
+    async def sleeper(d):
+        return None
+
+    feed = MarketDataFeed(watcher, "BTC/USD", "1h", on_bar=exploding_on_bar,
+                          clock=lambda: TS + 100 * H, sleeper=sleeper)
+    asyncio.run(feed.run())          # must not raise
+
+    assert seen["n"] > 1, "the feed must keep delivering after one bad bar"
+    assert not feed.stats.given_up
 
 
 def _collect(sink: list[Bar]):
@@ -709,3 +788,63 @@ def test_an_already_stored_bar_is_not_a_fault():
               close=1.0, volume=1.0, symbol="BTC/USD", timeframe="1h")
     asyncio.run(c._handle_bar(nxt))
     assert c.stats.bars_stored == 13
+
+
+class _Unexpected(BaseException):
+    """Deliberately not an `Exception` — the class of failure that slips past
+    every `except Exception` in the process, which is the residual case the
+    supervision layer exists for."""
+
+
+def test_a_dead_feed_task_is_reported_rather_than_silently_absent():
+    """Nineteen of the twenty days of the 2026-08-04 outage were invisible, and
+    this is why: a dead task and a quiet one look identical from outside.
+
+    `self._tasks` holds every Task for the process's lifetime, so none is ever
+    garbage-collected, so asyncio never emits its "exception was never
+    retrieved" warning. The collector must therefore examine its own children
+    instead of treating silence as health — the feed fix removes the known way
+    in, this removes the *class*.
+    """
+    log = InMemoryEventLog()
+    bus = EventBus(log, source="collector")
+
+    async def watcher(symbol, tf):
+        raise _Unexpected("nothing in the process catches this")
+
+    async def fetcher(symbol, tf, since, limit):
+        return []
+
+    async def scenario() -> dict[str, object]:
+        c = MarketDataCollector(
+            watcher, Backfiller(fetcher, request_pause=0), None,
+            config=CollectorConfig(symbols=("BTC/USD",), timeframes=("1h",),
+                                   staleness_check_seconds=0.01),
+            bus=bus, clock=lambda: TS)
+        await c.start()
+        await asyncio.sleep(0.2)      # let the feed die and the monitor tick
+        # Sampled while running: after `stop()` no feed is down, they are all
+        # stopped, and asking then would answer a different question.
+        summary = c.health_summary()
+        await c.stop()
+        return summary
+
+    summary = asyncio.run(scenario())
+    bus.flush()
+    events = list(log.read())
+
+    down = [e for e in events
+            if e.payload.get("kind") == "feed_down"]
+    assert down, "a feed task died and nothing in the collector said so"
+    assert down[0].severity is Severity.CRITICAL
+    assert down[0].payload["symbol"] == "BTC/USD"
+    assert down[0].payload["timeframe"] == "1h"
+    assert "nothing in the process catches this" in down[0].payload["detail"]
+
+    # Reported once as an alarm, then carried in every heartbeat as a standing
+    # condition. A CRITICAL event every 30 s for nineteen days is not an alarm.
+    assert len(down) == 1, "the transition must be announced once, not per tick"
+    beats = [e for e in events if e.type is EventType.HEARTBEAT]
+    assert beats, "the monitor loop never ticked — the test proves nothing"
+    assert beats[-1].payload["feeds_down"] == ["BTC/USD 1h"]
+    assert summary["feeds_down"] == ["BTC/USD 1h"]
