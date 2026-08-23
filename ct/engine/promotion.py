@@ -13,10 +13,11 @@ writer — Monte-Carlo p95 drawdown, backtest/paper correlation, benchmark
 Calmar). This evaluator computes what IS honestly computable today and NAMES
 the rest as failures instead of faking them:
 
-* computable now — paper days (from the audit trail of the human enable),
-  closed-trade count, and once ≥30 trades exist: per-trade Sharpe annualised
-  by the *observed* trade frequency, and max drawdown of the per-trade
-  equity path;
+* computable now — paper days (the audit trail of the human enable bounds
+  the window; the candles actually ingested on time decide which days in it
+  count), closed-trade count, and once ≥30 trades exist: per-trade Sharpe
+  annualised by the *observed* trade frequency, and max drawdown of the
+  per-trade equity path;
 * not yet measurable — the three backtest-dependent criteria, each listed in
   `failures[]` with the reason, so `passed` can never drift to True on
   criteria nobody measured.
@@ -34,6 +35,7 @@ import math
 from datetime import datetime
 from typing import Any
 
+from ct.data.integrity import TIMEFRAME_SECONDS, IntegrityConfig
 from ct.store.db import Database
 
 log = logging.getLogger(__name__)
@@ -41,6 +43,41 @@ log = logging.getLogger(__name__)
 MIN_PAPER_DAYS = 90
 MIN_TRADES = 30
 MIN_SHARPE = 1.0
+
+#: A bar counts as having arrived *on time* if it was stored within this many
+#: of its own intervals: one for the bar to close, plus the staleness tolerance
+#: the integrity monitor already applies. Reusing `max_stale_bars` rather than
+#: choosing a second number keeps one definition of "late" in the system.
+_TIMELY_INTERVALS = 1 + IntegrityConfig().max_stale_bars
+
+#: Generated from `TIMEFRAME_SECONDS` so interval lengths have exactly one
+#: definition. Static — no caller input reaches this string.
+_TIMELY_CASE = " ".join(f"WHEN '{tf}' THEN {secs * _TIMELY_INTERVALS}"
+                        for tf, secs in TIMEFRAME_SECONDS.items())
+
+#: Days on which this strategy actually had data to trade on.
+#:
+#: Not `(now - started).days`. That counted **nineteen days of a dead
+#: market-data feed** toward a 90-day paper record in August 2026, and would
+#: have reached 90/90 having proven nothing — the single most dangerous kind of
+#: wrong number, because the whole point of the window is to be evidence for
+#: putting real money at risk.
+#:
+#: A day counts when a bar *for that day* was stored close to when it should
+#: have been. Deliberately not "was it stored at all": the outage was later
+#: backfilled, so every one of those dead days now has candles. It is the
+#: **lateness of the ingest**, not the presence of the row, that separates a
+#: day the strategy traded from a day it was blind. Equally deliberately not
+#: "did it arrive on the websocket": most bars here land via prompt gap-fill,
+#: which is a healthy feed recovering, not a dead one.
+_PAPER_DAYS_SQL = f"""
+SELECT count(DISTINCT (ts AT TIME ZONE 'UTC')::date)
+  FROM candles
+ WHERE ts >= $2 AND ts <= $3
+   AND ($1::text IS NULL OR timeframe = $1)
+   AND ingested_at <= ts + make_interval(secs => CASE timeframe
+           {_TIMELY_CASE} ELSE 0 END)
+"""
 
 #: How much worse than the backtest's Monte-Carlo p95 drawdown the paper
 #: record may be before criterion 4 fails (ARCHITECTURE §8.3).
@@ -106,9 +143,17 @@ async def evaluate(db: Database, *, now: datetime) -> list[dict[str, Any]]:
         started = await db.fetchval(
             """SELECT min(ts) FROM audit_log
                WHERE action = 'strategy:paper' AND target = $1""", name)
+        # Pinned to the strategy's own timeframe, for the same reason
+        # criterion 4 pins it: a healthy 1d feed says nothing about whether a
+        # 4h strategy could trade.
+        tf = srow.get("timeframe") if hasattr(srow, "get") else None
         paper_days = 0
         if started is not None:
-            paper_days = max(0, (now - started).days)
+            # No audit row means no paper clock, and no window to bound the
+            # count — falling back to "whatever candles exist" would date the
+            # record from before the human ever enabled it.
+            paper_days = await db.fetchval(
+                _PAPER_DAYS_SQL, tf, started, now) or 0
 
         closed = await db.fetch(
             """SELECT ts, (payload->>'return_pct')::float8 AS ret
@@ -140,10 +185,9 @@ async def evaluate(db: Database, *, now: datetime) -> list[dict[str, Any]]:
 
         # Criterion 4 — measurable since 2026-07-30, when `backtests` gained
         # a writer: the newest walkforward Monte-Carlo p95 drawdown for this
-        # strategy ON ITS OWN TIMEFRAME. Without the timeframe pin, a 1d
-        # walkforward record would be compared against 4h paper trading —
-        # a mismatched envelope smuggled into the gate.
-        tf = srow.get("timeframe") if hasattr(srow, "get") else None
+        # strategy ON ITS OWN TIMEFRAME (`tf`, read above). Without the
+        # timeframe pin, a 1d walkforward record would be compared against 4h
+        # paper trading — a mismatched envelope smuggled into the gate.
         mc_p95 = await db.fetchval(
             """SELECT (metrics->'montecarlo'->>'p95_max_drawdown')::float8
                FROM backtests
@@ -185,8 +229,8 @@ async def evaluate(db: Database, *, now: datetime) -> list[dict[str, Any]]:
             name, now, row["passed"], paper_days, n_trades, sharpe, max_dd,
             row["mc_p95_dd"], failures)
         out.append(row)
-        log.info("promotion: %s day %d/%d, %d trades — %s", name, paper_days,
-                 MIN_PAPER_DAYS, n_trades,
+        log.info("promotion: %s %d/%d days with data, %d trades — %s", name,
+                 paper_days, MIN_PAPER_DAYS, n_trades,
                  "PASSED" if row["passed"] else f"{len(failures)} criteria open")
     return out
 
