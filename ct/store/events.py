@@ -26,7 +26,6 @@ backfill can safely overlap with live writes.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 from collections import deque
@@ -60,10 +59,14 @@ class PostgresEventSink:
         # takes the engine with it. Dropping is visible; OOM is not.
         self._queue: deque[Event] = deque(maxlen=queue_size)
         self._task: asyncio.Task[None] | None = None
+        # Captured at `start()` so `append` -- which the event bus may call from
+        # its worker thread -- can schedule a restart on the right loop.
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._stopping = asyncio.Event()
         self.written = 0
         self.dropped = 0
         self.write_failures = 0
+        self.restarts = 0
 
     # ── EventLog protocol ────────────────────────────────────────────────
 
@@ -72,6 +75,12 @@ class PostgresEventSink:
         if len(self._queue) == self._queue.maxlen:
             self.dropped += 1
         self._queue.append(event)
+        # `append` is the ONE method still being called when the drain has
+        # died, so it is the only place that can notice. qd-collector's sink
+        # stopped 5-10 minutes after every start for three weeks and nothing
+        # anywhere said so, because a Task held in an attribute is never
+        # garbage-collected and asyncio therefore never reports what ended it.
+        self._revive_if_dead()
 
     def read(self, **kw: Any) -> Iterator[Event]:
         """Not supported synchronously — use `fetch()`.
@@ -96,9 +105,42 @@ class PostgresEventSink:
     # ── the drain ────────────────────────────────────────────────────────
 
     async def start(self) -> None:
+        self._loop = asyncio.get_running_loop()
         if self._task is None or self._task.done():
             self._stopping.clear()
             self._task = asyncio.create_task(self._run(), name="pg-event-sink")
+
+    def _revive_if_dead(self) -> None:
+        """Restart the drain if its task ended while we are still running.
+
+        Cheap enough for the hot path: one `done()` check per event. Safe from
+        the bus's worker thread because the actual restart is handed back to
+        the sink's own loop.
+        """
+        task, loop = self._task, self._loop
+        if (task is None or loop is None or self._stopping.is_set()
+                or not task.done() or loop.is_closed()):
+            return
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                log.error("event sink drain died: %r — restarting", exc)
+            else:
+                log.error("event sink drain returned while still running — "
+                          "restarting")
+        else:
+            log.error("event sink drain was cancelled while still running — "
+                      "restarting")
+        self.restarts += 1
+        # Clear it first so a burst of appends cannot queue N restarts.
+        self._task = None
+        loop.call_soon_threadsafe(self._restart)
+
+    def _restart(self) -> None:
+        if self._stopping.is_set() or (self._task is not None
+                                       and not self._task.done()):
+            return
+        self._task = asyncio.create_task(self._run(), name="pg-event-sink")
 
     async def stop(self, *, drain: bool = True) -> None:
         self._stopping.set()
@@ -109,16 +151,31 @@ class PostgresEventSink:
             await self.drain_once()
 
     async def _run(self) -> None:
-        while not self._stopping.is_set():
-            try:
-                await self.drain_once()
-            except Exception:
-                self.write_failures += 1
-                log.exception("event sink drain failed; will retry")
-            # Timeout is the normal path: it means the interval elapsed with
-            # no shutdown request, so loop round and drain again.
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._stopping.wait(), self.flush_interval)
+        try:
+            while not self._stopping.is_set():
+                try:
+                    await self.drain_once()
+                except asyncio.CancelledError:
+                    raise
+                except BaseException:
+                    # `Exception` was too narrow. Whatever ended this task on
+                    # the NAS three times was not caught here and was never
+                    # reported, because nothing awaits the task.
+                    self.write_failures += 1
+                    log.exception("event sink drain failed; will retry")
+                # A plain sleep, deliberately, instead of
+                # `wait_for(self._stopping.wait(), ...)`. That wrapped a fresh
+                # waiter in a cancellation every second -- ~600 of them per ten
+                # minutes -- which is the most likely source of the stray
+                # cancellation that kept ending this task. Costs up to
+                # `flush_interval` of extra shutdown latency; `stop()` allows
+                # ten seconds.
+                await asyncio.sleep(self.flush_interval)
+        finally:
+            if not self._stopping.is_set():
+                log.error("event sink drain EXITED while still running — "
+                          "events are now queueing and will be dropped; only "
+                          "the JSONL log is keeping them")
 
     async def drain_once(self) -> int:
         """Write up to one batch. Returns rows attempted."""

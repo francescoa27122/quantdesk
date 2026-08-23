@@ -538,3 +538,82 @@ def test_degradation_is_reported_not_merely_logged():
     status = engine.status()
     assert status["degraded_cycles"] == 1
     assert status["step_failures"] >= 1
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# Event sink — the drain that stopped three times and never said so
+# ══════════════════════════════════════════════════════════════════════════
+
+class _NotAnException(BaseException):
+    """The class of failure `except Exception:` does not catch."""
+
+
+class _StubDb:
+    is_connected = True
+
+    def __init__(self) -> None:
+        self.batches = 0
+
+    async def executemany(self, sql, rows):
+        self.batches += 1
+
+
+def test_the_event_sink_drain_outlives_anything_its_body_can_raise():
+    """qd-collector's sink stopped writing 5-10 minutes after EVERY start --
+    2026-07-31, and twice on 2026-08-22 -- with nothing logged: no drain
+    failure, no traceback. `_run` catches `Exception`, and `self._task` is
+    stored and never awaited, so a BaseException ended the task in perfect
+    silence while the JSONL half of the Tee kept writing and the container
+    went on reporting `healthy` for three weeks.
+
+    The drain must survive anything its own body raises.
+    """
+    from ct.store.events import PostgresEventSink
+
+    async def scenario():
+        sink = PostgresEventSink(_StubDb(), flush_interval=0.01)
+        calls = {"n": 0}
+
+        async def hostile_drain():
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise _NotAnException("nothing catches this")
+            return 0
+
+        sink.drain_once = hostile_drain          # type: ignore[method-assign]
+        await sink.start()
+        await asyncio.sleep(0.25)
+        alive = sink._task is not None and not sink._task.done()
+        sink._stopping.set()
+        await asyncio.sleep(0.05)
+        return calls["n"], alive
+
+    n, alive = asyncio.run(scenario())
+    assert n > 2, f"the drain stopped at the first BaseException ({n} calls)"
+    assert alive, "the drain task ended and nothing restarted it"
+
+
+def test_a_dead_drain_is_revived_and_says_why(caplog):
+    """Belt and braces: even if something ends the task, the sink must notice
+    and come back. `append` is the one method still being called when the drain
+    is gone, so it is the only place that can tell."""
+    from ct.store.events import PostgresEventSink
+
+    async def scenario():
+        sink = PostgresEventSink(_StubDb(), flush_interval=0.01)
+        await sink.start()
+        await asyncio.sleep(0.05)
+        # Kill it the way production did: the task ends, nobody is awaiting it.
+        sink._task.cancel()
+        await asyncio.sleep(0.05)
+        assert sink._task.done(), "test did not actually kill the drain"
+        sink.append(Event(EventType.HEARTBEAT, {"i": 1}, source="chaos"))
+        await asyncio.sleep(0.1)
+        revived = sink._task is not None and not sink._task.done()
+        sink._stopping.set()
+        await asyncio.sleep(0.05)
+        return revived, sink.restarts
+
+    revived, restarts = asyncio.run(scenario())
+    assert revived, "a dead drain stayed dead"
+    assert restarts == 1
